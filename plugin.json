@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "petriakovenko.ledger",
+	"version": "0.1.0",
+	"title": "Ledger",
+	"description": "Personal multi-currency double-entry accounting ledger with Overview dashboard, Ledger, Balances, Currencies & FX rates, Quick Entry, and agent tools.",
+	"icon": "monitoring",
+	"requires": ["pi.harness"]
+}
