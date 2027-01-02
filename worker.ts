@@ -39,6 +39,7 @@ import {
 	CategoryColorSchema,
 	CategoryKindSchema,
 	CategoryRecordSchema,
+	CurrencyConversionSchema,
 	CurrencyKindSchema,
 	CurrencyRecordSchema,
 	FxRateRecordSchema,
@@ -56,6 +57,9 @@ const INSTRUCTIONS = `Personal multi-currency double-entry accounting ledger (Bl
 - Amounts are plain decimal strings ("42.50", "2180.00"). Dates are YYYY-MM-DD (default today).
 - Accounts and categories can be passed by exact id, name, unique partial name, or last4.
 - Pass a unique \`idempotencyKey\` on spend, income, and transfer calls so retries never duplicate money movement.
+- Cross-currency spends: pass \`amount\` in the currency actually paid (\`currency: "RSD"\` on a USD account) and never pre-convert by hand. The tool converts to the account's currency at the effective FX rate for \`date\` (newest rate with asOf <= date, rounded half away from zero), stores the transaction in the account's currency, prefixes the note with the original amount (do not repeat it), and answers \`conversion\` (formatted from/to amounts, \`rateFormatted\`, \`rateAsOf\`, \`rateSource\`). Tell the person the converted amount and the rate used.
+- Cross-currency transfers convert at the stored FX rate for \`date\` unless \`toAmount\` gives the exact received amount; the answer carries \`conversion\` (\`rateSource: "implied"\` when \`toAmount\` is given).
+- \`spend\` and \`transfer\` take \`dryRun: true\`: they answer the would-be \`transaction\` (with empty \`id\`) and \`conversion\` without recording anything. Commit by calling again without \`dryRun\` and with the same \`idempotencyKey\`.
 - For \`set_balance\`, preview first with \`dryRun: true\` and commit only after the person confirms the delta.
 - Voiding (\`void_tx\`) is append-only: it adds a reversal entry on the original date.`;
 
@@ -272,7 +276,7 @@ function balancesTool() {
 function spendTool() {
 	return defineTool({
 		name: toolName("spend"),
-		description: `Records a spend transaction on a ledger (${LEDGER_FROM}). Supports cross-currency spends (pass \`currency\` if different from the account's currency). Pass a unique \`idempotencyKey\`.`,
+		description: `Records a spend transaction on a ledger (${LEDGER_FROM}). Cross-currency: pass \`amount\` in the currency actually paid (\`currency\`, when different from the account's) and never pre-convert — the tool converts to the account's currency at the effective FX rate for \`date\` (newest rate with asOf <= date, rounded half away from zero), stores \`amountMinor\` in the account's currency, prefixes the note with the original amount, and answers \`conversion\` (formatted from/to amounts, \`rateFormatted\`, \`rateAsOf\`, \`rateSource\`; absent when the currencies match). \`dryRun: true\` previews the transaction and conversion without recording anything (its \`id\` is empty); commit by calling again without \`dryRun\` and with the same \`idempotencyKey\`. Pass a unique \`idempotencyKey\`.`,
 		parameters: obj({
 			ledger: LEDGER_ID,
 			account: str(),
@@ -283,10 +287,16 @@ function spendTool() {
 			note: opt(str()),
 			date: opt(str()),
 			idempotencyKey: opt(str()),
+			dryRun: opt(bool()),
 		}),
-		structuredOutputSchema: obj({ transaction: TransactionRecordSchema, duplicated: bool() }),
+		structuredOutputSchema: obj({
+			transaction: TransactionRecordSchema,
+			duplicated: bool(),
+			dryRun: bool(),
+			conversion: opt(CurrencyConversionSchema),
+		}),
 		execute: async (
-			{ ledger, account, category, amount, currency, payee, note, date, idempotencyKey },
+			{ ledger, account, category, amount, currency, payee, note, date, idempotencyKey, dryRun },
 			_api,
 			context,
 		) =>
@@ -304,6 +314,7 @@ function spendTool() {
 							...(date !== undefined ? { date } : {}),
 							actor: "agent",
 							...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+							...(dryRun !== undefined ? { dryRun } : {}),
 						},
 						ctx,
 					);
@@ -358,7 +369,7 @@ function incomeTool() {
 function transferTool() {
 	return defineTool({
 		name: toolName("transfer"),
-		description: `Records a transfer between two distinct accounts on a ledger (${LEDGER_FROM}). For cross-currency transfers, pass \`toAmount\` if you know the exact received amount; otherwise converts at stored FX rate.`,
+		description: `Records a transfer between two distinct accounts on a ledger (${LEDGER_FROM}). For cross-currency transfers, pass \`toAmount\` if you know the exact received amount; otherwise converts at the stored FX rate for \`date\`. Answers \`conversion\` when the account currencies differ (with the implied rate and \`rateSource: "implied"\` when \`toAmount\` is given). \`dryRun: true\` previews the transaction and conversion without recording anything (its \`id\` is empty); commit by calling again without \`dryRun\`. Pass a unique \`idempotencyKey\`.`,
 		parameters: obj({
 			ledger: LEDGER_ID,
 			fromAccount: str(),
@@ -369,10 +380,16 @@ function transferTool() {
 			note: opt(str()),
 			date: opt(str()),
 			idempotencyKey: opt(str()),
+			dryRun: opt(bool()),
 		}),
-		structuredOutputSchema: obj({ transaction: TransactionRecordSchema, duplicated: bool() }),
+		structuredOutputSchema: obj({
+			transaction: TransactionRecordSchema,
+			duplicated: bool(),
+			dryRun: bool(),
+			conversion: opt(CurrencyConversionSchema),
+		}),
 		execute: async (
-			{ ledger, fromAccount, toAccount, amount, toAmount, payee, note, date, idempotencyKey },
+			{ ledger, fromAccount, toAccount, amount, toAmount, payee, note, date, idempotencyKey, dryRun },
 			_api,
 			context,
 		) =>
@@ -390,6 +407,7 @@ function transferTool() {
 							...(date !== undefined ? { date } : {}),
 							actor: "agent",
 							...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+							...(dryRun !== undefined ? { dryRun } : {}),
 						},
 						ctx,
 					);

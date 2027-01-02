@@ -9,6 +9,7 @@ import type {
 	CategoryColor,
 	CategoryKind,
 	CategoryRecord,
+	CurrencyConversion,
 	CurrencyKind,
 	CurrencyRecord,
 	FxRateRecord,
@@ -598,6 +599,51 @@ export function convertToBaseMinor(
 	return divRoundHalfAway(num, den);
 }
 
+/**
+ * The effective rate between two non-equal currencies on `date`: `1 fromCode = num/den toCode`, plus the asOf and
+ * source of the stalest rate record it rests on (`fixed` when both are the base currency, which can't happen here).
+ */
+function effectiveCrossRate(
+	data: LedgerData,
+	fromCode: string,
+	toCode: string,
+	date: string,
+): { num: bigint; den: bigint; asOf: string; source: string } {
+	const fromRate = getEffectiveFxRate(data, fromCode, date);
+	const toRate = getEffectiveFxRate(data, toCode, date);
+	const records = [fromRate.record, toRate.record].filter((r): r is FxRateRecord => r !== undefined);
+	const governing = records.length > 0 ? records.reduce((a, b) => (a.asOf <= b.asOf ? a : b)) : undefined;
+	return {
+		num: fromRate.num * toRate.den,
+		den: fromRate.den * toRate.num,
+		asOf: governing?.asOf ?? date,
+		source: governing?.source ?? "fixed",
+	};
+}
+
+/** Describes how `fromMinor` `fromCur` became `toMinor` `toCur` at `rate` (1 fromCur = num/den toCur). */
+function describeConversion(
+	fromMinor: bigint,
+	fromCur: CurrencyRecord,
+	toMinor: bigint,
+	toCur: CurrencyRecord,
+	rate: { num: bigint; den: bigint; asOf: string; source: string },
+): CurrencyConversion {
+	return {
+		fromCurrency: fromCur.code,
+		fromAmountMinor: fromMinor.toString(),
+		fromAmountFormatted: formatMinor(fromMinor, fromCur.exponent, fromCur.symbol, fromCur.code, {
+			showSign: false,
+		}),
+		toCurrency: toCur.code,
+		toAmountMinor: toMinor.toString(),
+		toAmountFormatted: formatMinor(toMinor, toCur.exponent, toCur.symbol, toCur.code, { showSign: false }),
+		rateFormatted: formatFxPair(fromCur.code, toCur.code, rate.num, rate.den),
+		rateAsOf: rate.asOf,
+		rateSource: rate.source,
+	};
+}
+
 export function convertBetweenCurrencies(
 	data: LedgerData,
 	amountMinor: bigint,
@@ -1111,8 +1157,15 @@ export function applyRecordSpend(
 		date?: string;
 		actor?: string;
 		idempotencyKey?: string;
+		dryRun?: boolean;
 	},
-): { next: LedgerData; transaction: TransactionRecord; duplicated: boolean } {
+): {
+	next: LedgerData;
+	transaction: TransactionRecord;
+	duplicated: boolean;
+	dryRun: boolean;
+	conversion?: CurrencyConversion;
+} {
 	const date = assertIsoDate(input.date ?? todayIso());
 	const account = resolveAccount(data.accounts, input.accountId, false);
 	const acctCur = getCurrency(data, account.currency);
@@ -1125,15 +1178,31 @@ export function applyRecordSpend(
 
 	let acctAmountMinor = rawMinor;
 	let note = (input.note ?? "").trim();
+	let conversion: CurrencyConversion | undefined;
 
 	if (inputCur.code !== acctCur.code) {
 		acctAmountMinor = convertBetweenCurrencies(data, rawMinor, inputCur.code, acctCur.code, date);
 		const origTag = formatMinor(rawMinor, inputCur.exponent, inputCur.symbol, inputCur.code, { showSign: false });
 		note = note ? `${origTag} · ${note}` : origTag;
+		conversion = describeConversion(
+			rawMinor,
+			inputCur,
+			acctAmountMinor,
+			acctCur,
+			effectiveCrossRate(data, inputCur.code, acctCur.code, date),
+		);
 	}
 
 	const dup = checkIdempotency(data, input.idempotencyKey, "spend", account.id, acctAmountMinor.toString());
-	if (dup) return { next: data, transaction: dup, duplicated: true };
+	if (dup) {
+		return {
+			next: data,
+			transaction: dup,
+			duplicated: true,
+			dryRun: false,
+			...(conversion !== undefined ? { conversion } : {}),
+		};
+	}
 
 	const baseRate = getEffectiveFxRate(data, acctCur.code, date);
 	const baseAmountMinor = convertToBaseMinor(
@@ -1145,7 +1214,7 @@ export function applyRecordSpend(
 	);
 
 	const tx: TransactionRecord = {
-		id: `tx-${uuidv7()}`,
+		id: input.dryRun ? "" : `tx-${uuidv7()}`,
 		seq: data.nextSeq,
 		date,
 		kind: "spend",
@@ -1167,10 +1236,22 @@ export function applyRecordSpend(
 		idempotencyKey: (input.idempotencyKey ?? "").trim(),
 	};
 
+	if (input.dryRun) {
+		return {
+			next: data,
+			transaction: tx,
+			duplicated: false,
+			dryRun: true,
+			...(conversion !== undefined ? { conversion } : {}),
+		};
+	}
+
 	return {
 		next: { ...data, nextSeq: data.nextSeq + 1, transactions: [...data.transactions, tx] },
 		transaction: tx,
 		duplicated: false,
+		dryRun: false,
+		...(conversion !== undefined ? { conversion } : {}),
 	};
 }
 
@@ -1260,8 +1341,15 @@ export function applyRecordTransfer(
 		date?: string;
 		actor?: string;
 		idempotencyKey?: string;
+		dryRun?: boolean;
 	},
-): { next: LedgerData; transaction: TransactionRecord; duplicated: boolean } {
+): {
+	next: LedgerData;
+	transaction: TransactionRecord;
+	duplicated: boolean;
+	dryRun: boolean;
+	conversion?: CurrencyConversion;
+} {
 	const date = assertIsoDate(input.date ?? todayIso());
 	const fromAcct = resolveAccount(data.accounts, input.fromAccountId, false);
 	const toAcct = resolveAccount(data.accounts, input.toAccountId, false);
@@ -1273,17 +1361,40 @@ export function applyRecordTransfer(
 	const baseCur = getBaseCurrency(data);
 
 	const fromMinor = parseDecimalToMinor(input.amount, fromCur.exponent);
+	const givenToAmount = Boolean(input.toAmount?.trim());
 	let toMinor: bigint;
-	if (input.toAmount?.trim()) {
-		toMinor = parseDecimalToMinor(input.toAmount, toCur.exponent);
+	if (givenToAmount) {
+		toMinor = parseDecimalToMinor(input.toAmount as string, toCur.exponent);
 	} else if (fromCur.code === toCur.code) {
 		toMinor = fromMinor;
 	} else {
 		toMinor = convertBetweenCurrencies(data, fromMinor, fromCur.code, toCur.code, date);
 	}
 
+	let conversion: CurrencyConversion | undefined;
+	if (fromCur.code !== toCur.code) {
+		const rate = givenToAmount
+			? {
+					// The rate the two given amounts imply: 1 fromCur = (toMinor * 10^fromExp) / (fromMinor * 10^toExp) toCur.
+					num: toMinor * pow10(fromCur.exponent),
+					den: fromMinor * pow10(toCur.exponent),
+					asOf: date,
+					source: "implied",
+				}
+			: effectiveCrossRate(data, fromCur.code, toCur.code, date);
+		conversion = describeConversion(fromMinor, fromCur, toMinor, toCur, rate);
+	}
+
 	const dup = checkIdempotency(data, input.idempotencyKey, "transfer", fromAcct.id, fromMinor.toString());
-	if (dup) return { next: data, transaction: dup, duplicated: true };
+	if (dup) {
+		return {
+			next: data,
+			transaction: dup,
+			duplicated: true,
+			dryRun: false,
+			...(conversion !== undefined ? { conversion } : {}),
+		};
+	}
 
 	const fromRate = getEffectiveFxRate(data, fromCur.code, date);
 	const baseAmountMinor = convertToBaseMinor(
@@ -1295,7 +1406,7 @@ export function applyRecordTransfer(
 	);
 
 	const tx: TransactionRecord = {
-		id: `tx-${uuidv7()}`,
+		id: input.dryRun ? "" : `tx-${uuidv7()}`,
 		seq: data.nextSeq,
 		date,
 		kind: "transfer",
@@ -1317,10 +1428,22 @@ export function applyRecordTransfer(
 		idempotencyKey: (input.idempotencyKey ?? "").trim(),
 	};
 
+	if (input.dryRun) {
+		return {
+			next: data,
+			transaction: tx,
+			duplicated: false,
+			dryRun: true,
+			...(conversion !== undefined ? { conversion } : {}),
+		};
+	}
+
 	return {
 		next: { ...data, nextSeq: data.nextSeq + 1, transactions: [...data.transactions, tx] },
 		transaction: tx,
 		duplicated: false,
+		dryRun: false,
+		...(conversion !== undefined ? { conversion } : {}),
 	};
 }
 

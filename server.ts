@@ -21,6 +21,7 @@ import {
 import {
 	type AccountRecord,
 	type CategoryRecord,
+	type CurrencyConversion,
 	type CurrencyRecord,
 	type FxRateRecord,
 	type LedgerData,
@@ -49,10 +50,20 @@ export default defineFacet((host) => {
 				data: () => ledger.value,
 
 				recordSpend: async (args, ctx) => {
-					let out!: { transaction: TransactionRecord; duplicated: boolean };
+					let out!: {
+						transaction: TransactionRecord;
+						duplicated: boolean;
+						dryRun: boolean;
+						conversion?: CurrencyConversion;
+					};
 					await ledger.update((cur) => {
 						const res = applyRecordSpend(cur, args);
-						out = { transaction: res.transaction, duplicated: res.duplicated };
+						out = {
+							transaction: res.transaction,
+							duplicated: res.duplicated,
+							dryRun: res.dryRun,
+							...(res.conversion !== undefined ? { conversion: res.conversion } : {}),
+						};
 						return res.next;
 					}, ctx);
 					return out;
@@ -69,10 +80,20 @@ export default defineFacet((host) => {
 				},
 
 				recordTransfer: async (args, ctx) => {
-					let out!: { transaction: TransactionRecord; duplicated: boolean };
+					let out!: {
+						transaction: TransactionRecord;
+						duplicated: boolean;
+						dryRun: boolean;
+						conversion?: CurrencyConversion;
+					};
 					await ledger.update((cur) => {
 						const res = applyRecordTransfer(cur, args);
-						out = { transaction: res.transaction, duplicated: res.duplicated };
+						out = {
+							transaction: res.transaction,
+							duplicated: res.duplicated,
+							dryRun: res.dryRun,
+							...(res.conversion !== undefined ? { conversion: res.conversion } : {}),
+						};
 						return res.next;
 					}, ctx);
 					return out;

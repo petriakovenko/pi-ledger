@@ -124,6 +124,22 @@ export const TransactionRecordSchema = obj({
 });
 export type TransactionRecord = Static<typeof TransactionRecordSchema>;
 
+/** How a cross-currency amount was converted: the original amount, the account amount, and the rate used. */
+export const CurrencyConversionSchema = obj({
+	fromCurrency: str(),
+	fromAmountMinor: str(),
+	fromAmountFormatted: str(),
+	toCurrency: str(),
+	toAmountMinor: str(),
+	toAmountFormatted: str(),
+	/** The rate in natural orientation, e.g. `1 USD = 110.80 RSD`. */
+	rateFormatted: str(),
+	rateAsOf: str(),
+	/** `auto`, `manual`, `seed`, `fixed` (base currency), or `implied` (from the given amounts). */
+	rateSource: str(),
+});
+export type CurrencyConversion = Static<typeof CurrencyConversionSchema>;
+
 export const BalanceSnapshotRecordSchema = obj({
 	id: str(),
 	accountId: str(),
@@ -165,8 +181,14 @@ export const LedgerKind = ledgerPlugin.thing("ledger", {
 				date: opt(str()),
 				actor: opt(str()),
 				idempotencyKey: opt(str()),
+				dryRun: opt(bool()),
 			}),
-			obj({ transaction: TransactionRecordSchema, duplicated: bool() }),
+			obj({
+				transaction: TransactionRecordSchema,
+				duplicated: bool(),
+				dryRun: bool(),
+				conversion: opt(CurrencyConversionSchema),
+			}),
 		),
 		recordIncome: method(
 			obj({
@@ -193,8 +215,14 @@ export const LedgerKind = ledgerPlugin.thing("ledger", {
 				date: opt(str()),
 				actor: opt(str()),
 				idempotencyKey: opt(str()),
+				dryRun: opt(bool()),
 			}),
-			obj({ transaction: TransactionRecordSchema, duplicated: bool() }),
+			obj({
+				transaction: TransactionRecordSchema,
+				duplicated: bool(),
+				dryRun: bool(),
+				conversion: opt(CurrencyConversionSchema),
+			}),
 		),
 		voidTx: method(
 			obj({

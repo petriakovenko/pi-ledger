@@ -169,4 +169,106 @@ describe("double-entry multi-currency ledger", () => {
 		data = applyRemoveCurrency(data, "TRY");
 		assert.throws(() => applyRemoveCurrency(data, "EUR"), /accounts use it/);
 	});
+
+	it("answers the conversion on cross-currency spends and transfers, and previews with dryRun", () => {
+		let data = createDefaultLedgerData("USD");
+		data = applySetFxRate(data, { code: "EUR", rate: "5339/5000", asOf: "2026-12-01", source: "manual" }).next;
+		data = applySetFxRate(data, { code: "RSD", rate: "100/11023", asOf: "2026-12-01", source: "manual" }).next;
+		const usd = applyAddAccount(data, {
+			name: "Card USD",
+			accountType: "asset",
+			currency: "USD",
+			openingBalance: "100.00",
+			date: "2026-12-01",
+		});
+		data = usd.next;
+		const eur = applyAddAccount(data, {
+			name: "Bank EUR",
+			accountType: "asset",
+			currency: "EUR",
+			openingBalance: "1000.00",
+			date: "2026-12-01",
+		});
+		data = eur.next;
+
+		// 1,102.30 RSD on the USD card = $10.00 at the manual RSD rate
+		const spend = applyRecordSpend(data, {
+			accountId: usd.account.id,
+			categoryId: "Dining",
+			amount: "1102.30",
+			currency: "RSD",
+			payee: "Belgrade Bistro",
+			date: "2026-12-10",
+		});
+		assert.deepEqual(spend.conversion, {
+			fromCurrency: "RSD",
+			fromAmountMinor: "110230",
+			fromAmountFormatted: "1,102.30 RSD",
+			toCurrency: "USD",
+			toAmountMinor: "1000",
+			toAmountFormatted: "$10.00",
+			rateFormatted: "1 USD = 110.23 RSD",
+			rateAsOf: "2026-12-01",
+			rateSource: "manual",
+		});
+		assert.equal(spend.dryRun, false);
+		data = spend.next;
+
+		// Same-currency spend answers no conversion
+		const plain = applyRecordSpend(data, {
+			accountId: usd.account.id,
+			categoryId: "Dining",
+			amount: "5.00",
+			payee: "Kiosk",
+			date: "2026-12-10",
+		});
+		assert.equal(plain.conversion, undefined);
+
+		// dryRun previews the transaction and conversion without recording anything
+		const before = data.transactions.length;
+		const preview = applyRecordSpend(data, {
+			accountId: usd.account.id,
+			categoryId: "Dining",
+			amount: "2204.60",
+			currency: "RSD",
+			payee: "Belgrade Bistro",
+			date: "2026-12-10",
+			dryRun: true,
+		});
+		assert.equal(preview.dryRun, true);
+		assert.equal(preview.next, data);
+		assert.equal(preview.next.transactions.length, before);
+		assert.equal(preview.transaction.id, "");
+		assert.equal(preview.transaction.amountMinor, "2000");
+		assert.equal(preview.conversion?.fromAmountFormatted, "2,204.60 RSD");
+		assert.equal(preview.conversion?.rateFormatted, "1 USD = 110.23 RSD");
+
+		// Transfer without toAmount: converts at the stored FX rate
+		const auto = applyRecordTransfer(data, {
+			fromAccountId: eur.account.id,
+			toAccountId: usd.account.id,
+			amount: "100.00",
+			date: "2026-12-20",
+			dryRun: true,
+		});
+		assert.equal(auto.dryRun, true);
+		assert.equal(auto.next, data);
+		assert.equal(auto.transaction.toAmountMinor, "10678");
+		assert.equal(auto.conversion?.rateFormatted, "1 EUR = 1.0678 USD");
+		assert.equal(auto.conversion?.rateSource, "manual");
+		assert.equal(auto.conversion?.rateAsOf, "2026-12-01");
+
+		// Transfer with toAmount: the implied rate is reported
+		const given = applyRecordTransfer(data, {
+			fromAccountId: eur.account.id,
+			toAccountId: usd.account.id,
+			amount: "100.00",
+			toAmount: "110.00",
+			date: "2026-12-20",
+			dryRun: true,
+		});
+		assert.equal(given.conversion?.rateFormatted, "1 EUR = 1.10 USD");
+		assert.equal(given.conversion?.rateSource, "implied");
+		assert.equal(given.conversion?.rateAsOf, "2026-12-20");
+	});
 });
